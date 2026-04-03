@@ -1,0 +1,27 @@
+name: NYT Redeem Notifier
+
+on:
+  schedule:
+    # Runs every 72 hours (on the 1st, 4th, 7th... day of the month) at 14:00 UTC (morning in the US)
+    - cron: '0 14 */3 * *'
+  workflow_dispatch: # Allows you to manually trigger it from the Actions tab anytime
+
+jobs:
+  notify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+        
+      - name: Run Notifier Script
+        env:
+          PUSHBULLET_TOKEN: ${{ secrets.PUSHBULLET_TOKEN }}
+        run: python redeem.py
