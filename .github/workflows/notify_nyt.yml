@@ -2,8 +2,9 @@ name: NYT Redeem Notifier
 
 on:
   schedule:
-    # Runs every 72 hours (on the 1st, 4th, 7th... day of the month) at 14:00 UTC (morning in the US)
-    - cron: '0 14 */3 * *'
+    # Runs daily at 14:00 UTC (morning in the US)
+    # The true 72-hour cycle is enforced via math in the first step below
+    - cron: '0 14 * * *'
   workflow_dispatch: # Allows you to manually trigger it from the Actions tab anytime
 
 jobs:
@@ -12,18 +13,34 @@ jobs:
     env:
       FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
     steps:
+      - name: Check if exactly 72 hours have passed
+        id: interval
+        run: |
+          DAYS_SINCE_EPOCH=$(( $(date +%s) / 86400 ))
+          if [ $((DAYS_SINCE_EPOCH % 3)) -eq 0 ] || [ "${{ github.event_name }}" == "workflow_dispatch" ]; then
+            echo "should_run=true" >> $GITHUB_OUTPUT
+            echo "It is a 72-hour cycle interval. Proceeding!"
+          else
+            echo "should_run=false" >> $GITHUB_OUTPUT
+            echo "Not the 3rd day. Skipping."
+          fi
+
       - name: Checkout repository
+        if: steps.interval.outputs.should_run == 'true'
         uses: actions/checkout@v4
       
       - name: Set up Python
+        if: steps.interval.outputs.should_run == 'true'
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
           
       - name: Install dependencies
+        if: steps.interval.outputs.should_run == 'true'
         run: pip install -r requirements.txt
         
       - name: Run Notifier Script
+        if: steps.interval.outputs.should_run == 'true'
         env:
           PUSHBULLET_TOKEN: ${{ secrets.PUSHBULLET_TOKEN }}
         run: python redeem.py
