@@ -10,8 +10,6 @@ on:
 jobs:
   notify:
     runs-on: ubuntu-latest
-    env:
-      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
     steps:
       - name: Check if exactly 72 hours have passed
         id: interval
@@ -27,11 +25,11 @@ jobs:
 
       - name: Checkout repository
         if: steps.interval.outputs.should_run == 'true'
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
       
       - name: Set up Python
         if: steps.interval.outputs.should_run == 'true'
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: '3.12'
           
