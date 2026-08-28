@@ -10,11 +10,14 @@ def get_spl_nyt_link():
     response.raise_for_status()
     
     # Extract the NYT redeem link
-    match = re.search(r'https://[^"\'<>\s]*nytimes\.com/subscription/redeem/all-access[^"\'<>\s]*', response.text)
+    # Try the ezproxy link first
+    match = re.search(r'https://ezproxy\.spl\.org/login/nyt', response.text)
     if not match:
-        match = re.search(r'https://[^"\'<>\s]*nytimes\.com/subscription/redeem/[^"\'<>\s]*', response.text)
+        match = re.search(r'https://[^"\'<>\s]*nytimes\.com/subscription/redeem/all-access[^"\'<>\s]*', response.text)
         if not match:
-            raise Exception("Could not find New York Times redeem link on SPL site.")
+            match = re.search(r'https://[^"\'<>\s]*nytimes\.com/subscription/redeem/[^"\'<>\s]*', response.text)
+            if not match:
+                raise Exception("Could not find New York Times redeem link on SPL site.")
     
     link = match.group(0).replace('&amp;', '&')
     return link
