@@ -290,17 +290,35 @@ def main():
                 break
 
             # 3. Verify on the NYT account page.
+            #    Per Eric 2026-11-29, an active pass shows just
+            #    "All Access" here - no "Library" / "Seattle Public
+            #    Library" and no expiry date. So All Access is the
+            #    only reliable signal, and the page loads it via JS,
+            #    so wait for it instead of checking once after 3s.
             print(f"Verifying at {NYT_ACCOUNT_URL}")
             page.goto(NYT_ACCOUNT_URL, wait_until="domcontentloaded", timeout=60000)
-            page.wait_for_timeout(3000)
+            verified = False
+            account_text = ""
+            for attempt in range(6):
+                page.wait_for_timeout(5000)
+                try:
+                    account_text = page.inner_text("body").lower()
+                except Exception:
+                    account_text = ""
+                # Also check raw HTML - the text can be in a part
+                # of the page inner_text() misses.
+                html_text = page.content().lower()
+                if "all access" in account_text or "all access" in html_text:
+                    verified = True
+                    print(f"Verified on attempt {attempt + 1}: 'All Access' found.")
+                    break
+                print(f"Verification attempt {attempt + 1}: 'All Access' not yet visible, waiting...")
             save_debug(page, "04-account")
-            account_text = page.inner_text("body").lower()
-
-            verified = any(p in account_text for p in SUCCESS_PHRASES)
-            logged_in = nyt_email.split("@")[0].lower() in account_text or "sign out" in account_text or "log out" in account_text
+            print(f"Account page snippet: {account_text[:500]!r}")
+            logged_in = "sign out" in account_text or "log out" in account_text
 
             if verified:
-                print("Verified: NYT account page shows All Access / 72-hour access.")
+                print("Verified: NYT account page shows All Access.")
                 notify(
                     "NYT 72-Hour Pass renewed",
                     "Your Seattle Public Library NYT pass was redeemed automatically. It should be good for 72 hours.",
@@ -314,7 +332,7 @@ def main():
             save_debug(page, "04-account-unverified")
             msg = (
                 "Redeem flow finished without an error, but the NYT account "
-                "page did not show 'All Access' / '72-hour' wording, so I "
+                "page did not show 'All Access', so I "
                 "cannot confirm the pass is active. "
                 f"Logged-in indicator: {logged_in}. Please check "
                 "nytimes.com/account manually."
