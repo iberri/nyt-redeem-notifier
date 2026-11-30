@@ -21,8 +21,12 @@ What changed vs the old version:
 Secrets (GitHub Settings > Secrets and variables > Actions):
   SPL_CARD_NUMBER   - Seattle Public Library card number (required)
   SPL_PIN           - Library PIN (required)
-  NYT_EMAIL         - Optional: only used if NYT shows a login form.
-  NYT_PASSWORD      - Optional: only used if NYT shows a login form.
+  NYT_EMAIL         - Required in practice for the headless run:
+                      after clicking REDEEM, NYT redirects to
+                      myaccount.nytimes.com/auth/login to activate
+                      the gift code. You never see this in your own
+                      browser because you are already logged in there.
+  NYT_PASSWORD      - Same as NYT_EMAIL.
   PUSHBULLET_TOKEN  - Optional, but recommended: success/failure notice.
                       If unset, the script just logs and exits 0/1.
 
@@ -156,47 +160,80 @@ def click_button(page, patterns):
 
 
 def fill_nyt_login(page, email, password):
-    """If a NYT email/password login is visible, fill and submit it."""
-    body = page.inner_text("body").lower()
-    if "log in" not in body and "sign in" not in body and "email" not in body:
-        return False
+    """If this is a NYT login page, fill and submit it.
+
+    Job 141687269202 showed why the old version missed this:
+    after clicking REDEEM, NYT redirects to
+    myaccount.nytimes.com/auth/login?...redirect_uri=.../activate-access/...
+    The form there loads via JS, so checking inner_text() once
+    immediately after navigation misses it. Wait for the email
+    field instead, and treat the auth/login URL itself as a login
+    page even if the body text has not loaded yet.
+    """
+    is_auth_page = "myaccount.nytimes.com/auth/login" in page.url
     try:
-        email_box = page.locator(
-            'input[type="email"], input[name="email"], input[autocomplete="username"]'
-        ).first
-        if not email_box.is_visible():
-            return False
-        if not email or not password:
-            raise Exception(
-                "NYT showed a login form, but NYT_EMAIL / NYT_PASSWORD "
-                "are not set. Add them in GitHub Secrets, or check "
-                "debug/ to see what NYT actually asked for."
-            )
-        print("NYT login form found, signing in...")
-        email_box.fill(email)
-        # NYT is often two-step: email first, then Continue, then password.
-        click_button(page, ["continue", "log in", "sign in"])
-        page.wait_for_timeout(2000)
-        pw_box = page.locator(
-            'input[type="password"], input[name="password"], input[autocomplete="current-password"]'
-        ).first
-        if pw_box.is_visible():
-            pw_box.fill(password)
-            click_button(page, ["log in", "sign in", "continue"])
-            page.wait_for_timeout(4000)
-        print(f"After NYT login attempt: {page.url}")
-        return True
-    except Exception as e:
-        print(f"NYT login attempt did not complete cleanly: {e}")
+        body = page.inner_text("body").lower()
+    except Exception:
+        body = ""
+    if not is_auth_page and "log in" not in body and "sign in" not in body and "email" not in body:
         return False
+
+    # Wait for the form to actually render.
+    try:
+        page.wait_for_load_state("networkidle", timeout=15000)
+    except Exception:
+        pass
+    page.wait_for_timeout(3000)
+
+    email_box = page.locator(
+        'input[type="email"], input[name="email"], '
+        'input[autocomplete="username"], input[placeholder*="Email" i]'
+    ).first
+    try:
+        email_box.wait_for(state="visible", timeout=20000)
+    except Exception:
+        print("NYT login page, but no email field became visible in 20s.")
+        print(f"Current URL: {page.url}")
+        return False
+
+    if not email or not password:
+        raise Exception(
+            "NYT requires login to activate the gift code, but "
+            "NYT_EMAIL / NYT_PASSWORD are not set. Add them in "
+            "GitHub Secrets. In your own browser you never see this "
+            "because you are already logged in to NYT; the headless "
+            "runner has no NYT cookies, so it does ask."
+        )
+    print("NYT login form found, signing in...")
+    email_box.fill(email)
+    # NYT is two-step: email first, then Continue, then password.
+    click_button(page, ["continue", "log in", "sign in"])
+    page.wait_for_timeout(3000)
+    pw_box = page.locator(
+        'input[type="password"], input[name="password"], '
+        'input[autocomplete="current-password"]'
+    ).first
+    try:
+        pw_box.wait_for(state="visible", timeout=20000)
+        pw_box.fill(password)
+        click_button(page, ["log in", "sign in", "continue"])
+        page.wait_for_timeout(5000)
+    except Exception as e:
+        print(f"Password field did not appear after email step: {e}")
+    print(f"After NYT login attempt: {page.url}")
+    return True
 
 
 def main():
     card = env("SPL_CARD_NUMBER")
     pin = env("SPL_PIN")
-    # Optional on purpose: Eric says he never has to enter a NYT
-    # email/password in his browser, so only use these if a NYT
-    # login form actually appears in the headless run.
+    # Job 141687269202 proved these ARE needed in the headless run:
+    # REDEEM redirects to NYT login to activate the gift code.
+    # Eric never sees it in his browser because he is already
+    # logged in to NYT there; the runner has no NYT cookies.
+    # They are still read as optional here so the script can fail
+    # with a clear "add NYT_EMAIL / NYT_PASSWORD" message instead
+    # of a generic missing-env error at startup.
     nyt_email = env("NYT_EMAIL", required=False)
     nyt_password = env("NYT_PASSWORD", required=False)
 
