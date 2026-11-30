@@ -1,55 +1,350 @@
+"""
+Full-redeem version of nyt-redeem-notifier.
+
+What changed vs the old version:
+- Old: fetched the SPL page, extracted the ezproxy link, and sent it to
+  you on Pushbullet. You still had to click, log in to EZproxy, then
+  log in / redeem on NYT.
+- New: a headless browser (Playwright / Chromium) does the whole chain
+  in GitHub Actions:
+    1. https://ezproxy.spl.org/login/nyt
+       fill Library Card Number (field name "user") + PIN ("pass"), Login
+    2. follow the EZproxy -> NYT redirect
+    3. if NYT asks for a code, fill it from the redirect URL if present
+    4. if NYT asks you to log in, log in with NYT_EMAIL / NYT_PASSWORD
+       -- but only if that form actually appears. These are OPTIONAL.
+       If you never see a NYT login in your own browser, the script
+       will skip this step entirely when no form appears.
+    5. click Redeem / Activate / Continue if that button appears
+    6. verify on nytimes.com/account, then notify via Pushbullet
+
+Secrets (GitHub Settings > Secrets and variables > Actions):
+  SPL_CARD_NUMBER   - Seattle Public Library card number (required)
+  SPL_PIN           - Library PIN (required)
+  NYT_EMAIL         - Optional: only used if NYT shows a login form.
+  NYT_PASSWORD      - Optional: only used if NYT shows a login form.
+  PUSHBULLET_TOKEN  - Optional, but recommended: success/failure notice.
+                      If unset, the script just logs and exits 0/1.
+
+What is still unknown / fragile:
+- The exact EZproxy -> NYT hand-off was not observable without logging
+  in. The script therefore handles the cases we *did* observe:
+  a code-entry page, a NYT login page, and a Redeem/Activate button,
+  in a loop, and dumps a screenshot + page text on failure so you can
+  see what actually appeared. Run it once with workflow_dispatch and
+  check the debug artifact before trusting the schedule.
+- NYT may at any point add a CAPTCHA / bot check. No headless script
+  can reliably pass that, and this script does not try to evade one.
+  If that happens it will fail, save debug output, and notify you.
+
+Never print secrets. The card number is only ever logged as ****1234.
+"""
+
 import os
-import requests
 import re
 import sys
+from pathlib import Path
 
-def get_spl_nyt_link():
-    url = "https://www.spl.org/books-and-media/digital-magazines-and-newspapers/the-new-york-times-digital"
-    print("Fetching Seattle Public Library page...")
-    response = requests.get(url)
-    response.raise_for_status()
-    
-    # Extract the NYT redeem link
-    # Try the ezproxy link first
-    match = re.search(r'https://ezproxy\.spl\.org/login/nyt', response.text)
-    if not match:
-        match = re.search(r'https://[^"\'<>\s]*nytimes\.com/subscription/redeem/all-access[^"\'<>\s]*', response.text)
-        if not match:
-            match = re.search(r'https://[^"\'<>\s]*nytimes\.com/subscription/redeem/[^"\'<>\s]*', response.text)
-            if not match:
-                raise Exception("Could not find New York Times redeem link on SPL site.")
-    
-    link = match.group(0).replace('&amp;', '&')
-    return link
+import requests
 
-def send_pushbullet(link):
-    pb_token = os.environ.get("PUSHBULLET_TOKEN")
-    if not pb_token:
-        print("Error: PUSHBULLET_TOKEN environment variable not set. Please set it in GitHub Secrets.")
+DEBUG_DIR = Path("debug")
+DEBUG_DIR.mkdir(exist_ok=True)
+
+EZPROXY_URL = "https://ezproxy.spl.org/login/nyt"
+NYT_ACCOUNT_URL = "https://www.nytimes.com/account"
+
+# Button / prompt text we will try, in order, on NYT pages.
+REDEEM_PATTERNS = [
+    "redeem",
+    "activate",
+    "get access",
+    "continue",
+    "claim",
+]
+SUCCESS_PHRASES = [
+    "all access",
+    "72-hour",
+    "72 hours",
+    "72 hour",
+    "your pass",
+    "access activated",
+    "enjoy unlimited access",
+]
+
+
+def env(name, required=True):
+    value = os.environ.get(name, "").strip()
+    if required and not value:
+        print(f"Error: {name} is not set. Add it in GitHub Secrets.")
         sys.exit(1)
-        
-    print("Sending Pushbullet notification...")
-    url = "https://api.pushbullet.com/v2/pushes"
-    headers = {
-        "Access-Token": pb_token,
-        "Content-Type": "application/json"
-    }
+    return value
+
+
+def masked_card(card):
+    return "****" + card[-4:] if len(card) >= 4 else "****"
+
+
+def notify(title, body, url=None):
+    token = os.environ.get("PUSHBULLET_TOKEN", "").strip()
+    if not token:
+        print("PUSHBULLET_TOKEN not set, skipping notification.")
+        return
     data = {
-        "type": "link",
-        "title": "NYT 72-Hour Pass",
-        "body": "It's time to renew your Seattle Public Library New York Times pass! Click the link below to redeem.",
-        "url": link
+        "type": "link" if url else "note",
+        "title": title,
+        "body": body,
     }
-    
-    response = requests.post(url, headers=headers, json=data)
-    response.raise_for_status()
-    print("Notification sent successfully!")
+    if url:
+        data["url"] = url
+    try:
+        r = requests.post(
+            "https://api.pushbullet.com/v2/pushes",
+            headers={"Access-Token": token, "Content-Type": "application/json"},
+            json=data,
+            timeout=30,
+        )
+        r.raise_for_status()
+        print("Pushbullet notification sent.")
+    except Exception as e:  # notification failure must not mask the real result
+        print(f"Warning: Pushbullet failed: {e}")
+
+
+def save_debug(page, name):
+    try:
+        page.screenshot(path=str(DEBUG_DIR / f"{name}.png"), full_page=True)
+    except Exception as e:
+        print(f"Could not save screenshot {name}: {e}")
+    try:
+        (DEBUG_DIR / f"{name}.html").write_text(page.content(), encoding="utf-8")
+        (DEBUG_DIR / f"{name}.txt").write_text(
+            f"URL: {page.url}\nTitle: {page.title()}\n\n{page.inner_text('body')[:8000]}",
+            encoding="utf-8",
+        )
+    except Exception as e:
+        print(f"Could not save page dump {name}: {e}")
+    print(f"Debug saved: {name}  URL={page.url}  Title={page.title()!r}")
+
+
+def click_button(page, patterns):
+    """Click the first visible button/link matching any pattern. Returns text or None."""
+    for pattern in patterns:
+        try:
+            btn = page.get_by_role(
+                "button", name=re.compile(pattern, re.I)
+            ).first
+            if btn.is_visible():
+                text = (btn.inner_text() or pattern).strip()
+                print(f"Clicking button: {text!r}")
+                btn.click(timeout=10000)
+                page.wait_for_timeout(3000)
+                return text
+        except Exception:
+            pass
+        try:
+            link = page.get_by_role(
+                "link", name=re.compile(pattern, re.I)
+            ).first
+            if link.is_visible():
+                text = (link.inner_text() or pattern).strip()
+                print(f"Clicking link: {text!r}")
+                link.click(timeout=10000)
+                page.wait_for_timeout(3000)
+                return text
+        except Exception:
+            pass
+    return None
+
+
+def fill_nyt_login(page, email, password):
+    """If a NYT email/password login is visible, fill and submit it."""
+    body = page.inner_text("body").lower()
+    if "log in" not in body and "sign in" not in body and "email" not in body:
+        return False
+    try:
+        email_box = page.locator(
+            'input[type="email"], input[name="email"], input[autocomplete="username"]'
+        ).first
+        if not email_box.is_visible():
+            return False
+        if not email or not password:
+            raise Exception(
+                "NYT showed a login form, but NYT_EMAIL / NYT_PASSWORD "
+                "are not set. Add them in GitHub Secrets, or check "
+                "debug/ to see what NYT actually asked for."
+            )
+        print("NYT login form found, signing in...")
+        email_box.fill(email)
+        # NYT is often two-step: email first, then Continue, then password.
+        click_button(page, ["continue", "log in", "sign in"])
+        page.wait_for_timeout(2000)
+        pw_box = page.locator(
+            'input[type="password"], input[name="password"], input[autocomplete="current-password"]'
+        ).first
+        if pw_box.is_visible():
+            pw_box.fill(password)
+            click_button(page, ["log in", "sign in", "continue"])
+            page.wait_for_timeout(4000)
+        print(f"After NYT login attempt: {page.url}")
+        return True
+    except Exception as e:
+        print(f"NYT login attempt did not complete cleanly: {e}")
+        return False
+
+
+def main():
+    card = env("SPL_CARD_NUMBER")
+    pin = env("SPL_PIN")
+    # Optional on purpose: Eric says he never has to enter a NYT
+    # email/password in his browser, so only use these if a NYT
+    # login form actually appears in the headless run.
+    nyt_email = env("NYT_EMAIL", required=False)
+    nyt_password = env("NYT_PASSWORD", required=False)
+
+    print(f"Starting full redeem for SPL card {masked_card(card)}")
+
+    # Import here so --check-config / syntax checks don't need Playwright.
+    from playwright.sync_api import sync_playwright
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True, args=["--no-sandbox"])
+        context = browser.new_context(
+            viewport={"width": 1280, "height": 800},
+            user_agent=(
+                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+            ),
+        )
+        page = context.new_page()
+        try:
+            # 1. SPL EZproxy login
+            print(f"Opening {EZPROXY_URL}")
+            page.goto(EZPROXY_URL, wait_until="domcontentloaded", timeout=60000)
+            page.wait_for_timeout(2000)
+            save_debug(page, "01-ezproxy")
+
+            # Fields observed live on 2026-11-29:
+            #   Library Card Number: input[name="user"]
+            #   PIN:                 input[name="pass"]
+            #   Button:              "Login"
+            page.locator('input[name="user"]').first.fill(card)
+            page.locator('input[name="pass"]').first.fill(pin)
+            print("Submitting EZproxy login...")
+            page.get_by_role("button", name=re.compile("login", re.I)).first.click()
+            try:
+                page.wait_for_url("**nytimes.com**", timeout=60000)
+            except Exception:
+                # Either still on EZproxy (bad card/PIN) or NYT took a
+                # different path - dump state and fail loudly.
+                page.wait_for_timeout(3000)
+                save_debug(page, "02-after-ezproxy-login")
+                raise Exception(
+                    "Did not reach nytimes.com after EZproxy login. "
+                    "Check debug/02-after-ezproxy-login - likely a wrong "
+                    "card number / PIN, or EZproxy showed an error."
+                )
+            print(f"Reached NYT: {page.url}")
+            save_debug(page, "02-nyt-landing")
+
+            # 2. NYT side: code entry / login / redeem, in a loop.
+            #    We do not know the exact hand-off, so handle each
+            #    prompt as it appears, up to 6 steps.
+            for step in range(6):
+                body = page.inner_text("body")
+                low = body.lower()
+                print(f"--- NYT step {step + 1}: {page.url} ---")
+
+                # 2a. Code-entry page ("Enter code here" + REDEEM).
+                #     If EZproxy put a code in the URL, use it.
+                if "enter code" in low:
+                    code = None
+                    m = re.search(r"[?&](?:code|access_code|token)=([^&]+)", page.url)
+                    if m:
+                        code = m.group(1)
+                    if code:
+                        print("Filling access code from redirect URL.")
+                        page.locator('input[type="text"]').first.fill(code)
+                        click_button(page, ["redeem"])
+                        continue
+                    save_debug(page, "03-code-entry-no-code")
+                    raise Exception(
+                        "NYT showed a code-entry page but the redirect URL "
+                        "had no code in it. See debug/03-code-entry-no-code."
+                    )
+
+                # 2b. NYT login, if prompted.
+                if fill_nyt_login(page, nyt_email, nyt_password):
+                    save_debug(page, f"03-after-nyt-login-{step}")
+                    continue
+
+                # 2c. Redeem / Activate button, if present.
+                clicked = click_button(page, REDEEM_PATTERNS)
+                if clicked:
+                    save_debug(page, f"03-after-click-{step}")
+                    continue
+
+                # 2d. Nothing left to click - check for success text.
+                if any(p in low for p in SUCCESS_PHRASES):
+                    print("Success phrase found on NYT page.")
+                    break
+                print("No code form, login form, or redeem button found on this page.")
+                break
+
+            # 3. Verify on the NYT account page.
+            print(f"Verifying at {NYT_ACCOUNT_URL}")
+            page.goto(NYT_ACCOUNT_URL, wait_until="domcontentloaded", timeout=60000)
+            page.wait_for_timeout(3000)
+            save_debug(page, "04-account")
+            account_text = page.inner_text("body").lower()
+
+            verified = any(p in account_text for p in SUCCESS_PHRASES)
+            logged_in = nyt_email.split("@")[0].lower() in account_text or "sign out" in account_text or "log out" in account_text
+
+            if verified:
+                print("Verified: NYT account page shows All Access / 72-hour access.")
+                notify(
+                    "NYT 72-Hour Pass renewed",
+                    "Your Seattle Public Library NYT pass was redeemed automatically. It should be good for 72 hours.",
+                    url="https://www.nytimes.com/account",
+                )
+                return 0
+
+            # We got through EZproxy + NYT without an error, but the
+            # account page did not show the expected success wording.
+            # Do NOT claim success - tell Eric to check manually.
+            save_debug(page, "04-account-unverified")
+            msg = (
+                "Redeem flow finished without an error, but the NYT account "
+                "page did not show 'All Access' / '72-hour' wording, so I "
+                "cannot confirm the pass is active. "
+                f"Logged-in indicator: {logged_in}. Please check "
+                "nytimes.com/account manually."
+            )
+            print(msg)
+            notify("NYT pass: please check", msg, url="https://www.nytimes.com/account")
+            return 1
+
+        except Exception as e:
+            print(f"An error occurred: {e}")
+            try:
+                save_debug(page, "99-error")
+            except Exception:
+                pass
+            notify(
+                "NYT pass redeem FAILED",
+                f"Automatic redeem failed: {e}. Check the GitHub Actions run for the debug screenshots.",
+            )
+            return 1
+        finally:
+            browser.close()
+
 
 if __name__ == "__main__":
-    try:
-        url = get_spl_nyt_link()
-        print(f"Found URL: {url}")
-        send_pushbullet(url)
-    except Exception as e:
-        print(f"An error occurred: {e}")
-        sys.exit(1)
+    if "--check-config" in sys.argv:
+        for name in ["SPL_CARD_NUMBER", "SPL_PIN"]:
+            present = bool(os.environ.get(name, "").strip())
+            print(f"{name}: {'set' if present else 'MISSING'}")
+        for name in ["NYT_EMAIL", "NYT_PASSWORD", "PUSHBULLET_TOKEN"]:
+            present = bool(os.environ.get(name, "").strip())
+            print(f"{name}: {'set' if present else 'not set (optional)'}")
+        sys.exit(0)
+    sys.exit(main())
