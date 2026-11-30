@@ -194,6 +194,44 @@ def fill_nyt_login(page, email, password):
     except Exception:
         print("NYT login page, but no email field became visible in 20s.")
         print(f"Current URL: {page.url}")
+        # Diagnostic dump - job #247 showed inner_text() was empty
+        # on this page, so the form may be in an iframe, use a
+        # different selector, or the page may not have rendered at
+        # all in headless Chromium. Log what IS in the DOM so we
+        # can pick the right selector next time, instead of guessing.
+        try:
+            print(f"Page HTML length: {len(page.content())}")
+            print(f"Body text length: {len(page.inner_text('body'))}")
+            for frame in page.frames:
+                print(f"Frame: {frame.url}")
+            inputs = page.locator("input").all()
+            print(f"Found {len(inputs)} <input> elements on the main page:")
+            for inp in inputs:
+                try:
+                    print(
+                        "  input type=%r name=%r id=%r placeholder=%r "
+                        "autocomplete=%r visible=%s"
+                        % (
+                            inp.get_attribute("type"),
+                            inp.get_attribute("name"),
+                            inp.get_attribute("id"),
+                            inp.get_attribute("placeholder"),
+                            inp.get_attribute("autocomplete"),
+                            inp.is_visible(),
+                        )
+                    )
+                except Exception as e:
+                    print(f"  input (could not read attributes): {e}")
+            buttons = page.locator("button").all()
+            print(f"Found {len(buttons)} <button> elements:")
+            for btn in buttons[:20]:
+                try:
+                    print(f"  button: {btn.inner_text()!r} visible={btn.is_visible()}")
+                except Exception:
+                    pass
+        except Exception as e:
+            print(f"Diagnostic dump failed: {e}")
+        save_debug(page, "03-login-no-email-field")
         return False
 
     if not email or not password:
