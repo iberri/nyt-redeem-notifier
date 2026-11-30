@@ -49,8 +49,6 @@ jobs:
         env:
           SPL_CARD_NUMBER: ${{ secrets.SPL_CARD_NUMBER }}
           SPL_PIN: ${{ secrets.SPL_PIN }}
-          NYT_EMAIL: ${{ secrets.NYT_EMAIL }}
-          NYT_PASSWORD: ${{ secrets.NYT_PASSWORD }}
           PUSHBULLET_TOKEN: ${{ secrets.PUSHBULLET_TOKEN }}
         run: python redeem.py
 
