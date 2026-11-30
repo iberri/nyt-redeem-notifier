@@ -2,9 +2,12 @@ name: NYT Redeem Notifier
 
 on:
   schedule:
-    # Runs daily at 14:00 UTC (morning in the US)
-    # The true 72-hour cycle is enforced via math in the first step below
-    - cron: '0 14 * * *'
+    # Runs daily at 07:30 UTC, which is 23:30 PST the previous day.
+    # Eric manually redeemed at 11:00 PM PST on Sun 2026-11-29,
+    # so the pass expires at 11:00 PM PST on Wed 2026-12-02.
+    # Running at 11:30 PM PST gives it 30 minutes past expiry.
+    # The 72-hour cycle is enforced via the anchor-date math below.
+    - cron: '30 7 * * *'
   workflow_dispatch: # Allows you to manually trigger it from the Actions tab anytime
 
 jobs:
@@ -13,11 +16,17 @@ jobs:
     permissions:
       contents: read
     steps:
-      - name: Check if exactly 72 hours have passed
+      - name: Check if 72 hours have passed since last redeem
         id: interval
         run: |
-          DAYS_SINCE_EPOCH=$(( $(date +%s) / 86400 ))
-          if [ $((DAYS_SINCE_EPOCH % 3)) -eq 0 ] || [ "${{ github.event_name }}" == "workflow_dispatch" ]; then
+          # Anchor: the date Eric last redeemed manually, in PST.
+          # 2026-11-29 23:00 PST -> expires 2026-12-02 23:00 PST.
+          # Next runs: 2026-12-02, 2026-12-05, 2026-12-08, ...
+          ANCHOR_DATE="2026-11-29"
+          TODAY_PST=$(TZ=America/Los_Angeles date +%F)
+          DAYS_SINCE=$(( ($(date -d "$TODAY_PST" +%s) - $(date -d "$ANCHOR_DATE" +%s)) / 86400 ))
+          echo "Today (PST): $TODAY_PST, days since anchor ($ANCHOR_DATE): $DAYS_SINCE"
+          if [ $((DAYS_SINCE % 3)) -eq 0 ] || [ "${{ github.event_name }}" == "workflow_dispatch" ]; then
             echo "should_run=true" >> $GITHUB_OUTPUT
             echo "It is a 72-hour cycle interval. Proceeding!"
           else
